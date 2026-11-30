@@ -1217,6 +1217,7 @@ async fn import_catalog_imports_live_models_into_custom_models() {
     assert_eq!(json["provider"], "openai-compatible-local");
     assert_eq!(json["connectionId"], "compat-1");
     assert_eq!(json["imported"], 2);
+    assert_eq!(json["added"], 2);
     assert_eq!(json["skipped"], 0);
     assert_eq!(json["total"], 2);
 
@@ -1226,6 +1227,7 @@ async fn import_catalog_imports_live_models_into_custom_models() {
         .iter()
         .find(|m| m.id == "gpt-5.2")
         .expect("gpt-5.2 should have been imported");
+    assert_eq!(imported.provider_alias, "openai-compatible-local");
     assert_eq!(
         imported.extra.get("source").and_then(|v| v.as_str()),
         Some("imported")

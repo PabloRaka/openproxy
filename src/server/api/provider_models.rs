@@ -43,6 +43,12 @@ const GEMINI_CLIENT_ID: &str =
     "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
 const GEMINI_CLI_MODELS_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+const ANTIGRAVITY_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const ANTIGRAVITY_MODELS_URLS: &[&str] = &[
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+];
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 const KIRO_AUTH_SERVICE: &str = "https://prod.us-east-1.auth.desktop.kiro.dev";
@@ -180,12 +186,19 @@ pub(super) async fn import_provider_models(
     // from the fresh listing are dropped (compat knobs preserved for
     // re-imports); operator rows are always preserved; operator fields win on
     // id collision. The whole merge applies atomically inside one write lock.
+    let mut seen_ids = std::collections::BTreeSet::new();
     let fresh: Vec<super::model_merge::DiscoveredModel> = payload
         .models
         .iter()
         .filter_map(|model| {
-            let id = model.id.trim().to_string();
-            if id.is_empty() {
+            let trimmed = model.id.trim();
+            let normalized = if provider == "qoder" {
+                trimmed.strip_prefix("qoder/").unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            let id = normalized.trim().to_string();
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
                 return None;
             }
             let mut extra = model.extra.clone();
@@ -218,6 +231,22 @@ pub(super) async fn import_provider_models(
         .filter(|m| m.provider_alias == provider_alias && m.r#type == "llm")
         .cloned()
         .collect();
+    let existing_ids: std::collections::BTreeSet<&str> = previous
+        .iter()
+        .map(|m| m.id.as_str())
+        .chain(
+            crate::core::model::catalog::provider_catalog()
+                .models_for_alias(&provider_alias)
+                .unwrap_or(&[])
+                .iter()
+                .map(|m| m.id.as_str()),
+        )
+        .collect();
+    let added = fresh
+        .iter()
+        .filter(|m| !existing_ids.contains(m.id.as_str()))
+        .count();
+
     let mut compat = super::model_merge::CompatOverrideStore::default();
     let outcome = super::model_merge::merge_model_listing(&previous, &fresh, "llm", &mut compat);
     // `imported` counts rows actually added: an operator row that the fresh
@@ -229,14 +258,21 @@ pub(super) async fn import_provider_models(
         .saturating_sub(outcome.updated_custom.len());
     let dropped = outcome.dropped_imported.len();
     let preserved = outcome.preserved_custom.len();
-    let keep_rows = outcome.keep;
+    let mut keep_rows = outcome.keep;
+    for row in &mut keep_rows {
+        if row.provider_alias.is_empty() {
+            row.provider_alias = provider_alias.clone();
+        }
+    }
 
     let alias_for_merge = provider_alias.clone();
     state
         .db
         .update(move |db| {
-            db.custom_models
-                .retain(|m| !(m.provider_alias == alias_for_merge && m.r#type == "llm"));
+            db.custom_models.retain(|m| {
+                !((m.provider_alias == alias_for_merge || m.provider_alias.is_empty())
+                    && m.r#type == "llm")
+            });
             db.custom_models.extend(keep_rows);
         })
         .await
@@ -250,16 +286,20 @@ pub(super) async fn import_provider_models(
         .filter(|m| m.provider_alias == provider_alias && m.r#type == "llm")
         .count();
 
-    Json(json!({
+    let mut body = json!({
         "provider": provider,
         "connectionId": connection.id,
         "imported": imported,
+        "added": added,
         "skipped": kept.saturating_sub(imported),
         "total": total,
         "dropped": dropped,
         "preservedCustom": preserved,
-    }))
-    .into_response()
+    });
+    if let Some(warning) = payload.warning {
+        body["warning"] = serde_json::Value::String(warning);
+    }
+    Json(body).into_response()
 }
 
 pub(super) async fn fetch_compatible_model_ids(connection: &ProviderConnection) -> Vec<String> {
@@ -398,6 +438,8 @@ pub(super) fn supports_models_discovery(provider: &str) -> bool {
                 | "tokenharbor"
                 | "minimax-code"
                 | "minimax-code-global"
+                | "zed"
+                | "cursor"
         )
 }
 
@@ -502,11 +544,7 @@ async fn fetch_provider_models_response(
                 .ok_or_else(|| RouteError::unauthorized("No valid token found"))?;
             fetch_codex_models(state, connection, &token).await
         }
-        "antigravity" => {
-            let token = primary_token(connection)
-                .ok_or_else(|| RouteError::unauthorized("No valid token found"))?;
-            fetch_antigravity_models(connection, &token).await
-        }
+        "antigravity" => fetch_antigravity_models_with_fallback(state, connection).await,
         "github" => {
             let token = primary_token(connection)
                 .ok_or_else(|| RouteError::unauthorized("No valid token found"))?;
@@ -1603,24 +1641,98 @@ async fn fetch_codex_models(
     fetch_codex_models_with_token(connection, token).await
 }
 
-async fn fetch_antigravity_models(
-    connection: &ProviderConnection,
-    token: &str,
-) -> Result<ProviderModelsResponse, RouteError> {
-    let client = http_client()?;
+async fn send_antigravity_models_request(
+    url: &str,
+    access_token: &str,
+    project_id: Option<&str>,
+) -> Result<Value, FetchJsonError> {
+    let client = http_client().map_err(|error| FetchJsonError::Network(error.message))?;
+    let body = project_id
+        .map(|project| json!({ "project": project }))
+        .unwrap_or_else(|| json!({}));
     let request = client
-        .post("https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:models")
+        .post(url)
         .header(CONTENT_TYPE, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({}));
-    let payload = fetch_json(request)
-        .await
-        .map_err(map_upstream_route_error)?;
-    Ok(response_with_models(
-        connection,
-        parse_array_models(payload.get("models")),
-        None,
-    ))
+        .header(AUTHORIZATION, format!("Bearer {access_token}"))
+        .header(
+            "User-Agent",
+            crate::core::config::app_constants::ANTIGRAVITY_IDE_USER_AGENT,
+        )
+        .header("X-Client-Name", "antigravity")
+        .header(
+            "X-Client-Version",
+            crate::core::config::app_constants::ANTIGRAVITY_IDE_VERSION,
+        )
+        .header("x-request-source", "local")
+        .json(&body);
+    fetch_json(request).await
+}
+
+async fn fetch_antigravity_models_with_fallback(
+    state: &AppState,
+    connection: &ProviderConnection,
+) -> Result<ProviderModelsResponse, RouteError> {
+    let mut access_token = primary_token(connection)
+        .ok_or_else(|| RouteError::unauthorized("No valid token found"))?;
+    let project_id = connection
+        .project_id
+        .clone()
+        .or_else(|| provider_specific_string(connection, "projectId"));
+
+    let mut refreshed_once = false;
+    let mut last_error: Option<String> = None;
+
+    for url in ANTIGRAVITY_MODELS_URLS {
+        let mut response =
+            send_antigravity_models_request(url, &access_token, project_id.as_deref()).await;
+
+        if !refreshed_once
+            && matches!(
+                response,
+                Err(FetchJsonError::Http(status, _))
+                    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+            )
+        {
+            if let Some(refresh_token) = connection.refresh_token.as_deref() {
+                refreshed_once = true;
+                if let Ok(refreshed) = refresh_google_token(
+                    refresh_token,
+                    ANTIGRAVITY_CLIENT_ID,
+                    crate::oauth::secret::antigravity_client_secret(),
+                )
+                .await
+                {
+                    persist_refreshed_credentials(state, connection, &refreshed).await;
+                    access_token = refreshed.access_token;
+                    response =
+                        send_antigravity_models_request(url, &access_token, project_id.as_deref())
+                            .await;
+                }
+            }
+        }
+
+        match response {
+            Ok(payload) => {
+                let models = parse_gemini_cli_models(&payload);
+                if !models.is_empty() {
+                    return Ok(response_with_models(connection, models, None));
+                }
+                last_error = Some("Live Antigravity model listing returned no models.".to_string());
+            }
+            Err(error) => {
+                last_error = Some(format!(
+                    "Failed to fetch Antigravity models: {}",
+                    fetch_json_error_message(error)
+                ));
+            }
+        }
+    }
+
+    let mut fallback = static_catalog_models_response(connection, "ag");
+    if let Some(warning) = last_error {
+        fallback.warning = Some(warning);
+    }
+    Ok(fallback)
 }
 
 async fn fetch_github_models(
@@ -2664,6 +2776,9 @@ mod tests {
         // silently no-opped on its catalog — the dashboard kept offering a
         // stale model list while the provider had moved on.
         assert!(supports_models_discovery("opencode-go"));
+        assert!(supports_models_discovery("antigravity"));
+        assert!(supports_models_discovery("zed"));
+        assert!(supports_models_discovery("cursor"));
         assert!(supports_models_discovery("nvidia"));
         assert!(supports_models_discovery("openrouter"));
         assert!(supports_models_discovery("kilocode"));
@@ -2671,6 +2786,23 @@ mod tests {
         assert!(supports_models_discovery("openai-compatible-chat"));
         assert!(supports_models_discovery("anthropic-compatible-chat"));
         assert!(!supports_models_discovery("totally-unknown-provider"));
+    }
+
+    #[test]
+    fn parse_antigravity_fetch_available_models_object_shape() {
+        let payload = json!({
+            "models": {
+                "claude-sonnet-4-6": { "displayName": "Claude Sonnet 4.6", "isInternal": false },
+                "gemini-3.8-flash-high": { "displayName": "Gemini 3.8 Flash High" },
+                "chat_20706": { "displayName": "Internal Chat", "isInternal": true }
+            }
+        });
+
+        let models = parse_gemini_cli_models(&payload);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"claude-sonnet-4-6"));
+        assert!(ids.contains(&"gemini-3.8-flash-high"));
+        assert!(!ids.contains(&"chat_20706"));
     }
 
     #[test]

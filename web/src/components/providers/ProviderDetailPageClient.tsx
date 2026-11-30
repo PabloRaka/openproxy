@@ -114,8 +114,9 @@ export default function ProviderDetailPageClient() {
   const [oneByOneResults, setOneByOneResults] = useState<Record<string, { state: string; error: string | null }>>({});
   const [oneByOneSummary, setOneByOneSummary] = useState<null | { total: number; completed: number; passed: number; failed: number; stopped: boolean }>(null);
   const stopOneByOneRef = useRef(false);
-  const [importingQoderModels, setImportingQoderModels] = useState(false);
-  const [importingClineModels, setImportingClineModels] = useState(false);
+  const [fetchingProviderModels, setFetchingProviderModels] = useState(false);
+  const fetchingProviderModelsRef = useRef(false);
+  const autoFetchedConnRef = useRef<Set<string>>(new Set());
   const { copied, copy } = useCopyToClipboard();
   const notify = useNotificationStore();
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
@@ -511,123 +512,66 @@ export default function ProviderDetailPageClient() {
     openOAuthConnection();
   };
 
-  const handleImportQoderModels = async () => {
-    if (importingQoderModels) return;
-    const activeConnection = connections.find((conn: any) => conn.isActive !== false);
-    if (!activeConnection) {
-      notify.error("Please add an active Qoder connection first");
-      return;
-    }
-
-    setImportingQoderModels(true);
-    try {
-      const res = await fetch(`/api/providers/${activeConnection.id}/models`);
-      const data = await res.json();
-      if (!res.ok) {
-        notify.error(data.error || "Failed to fetch models");
-        return;
-      }
-      const fetched = data.models || [];
-      if (fetched.length === 0) {
-        notify.error("No models returned");
+  const handleFetchProviderModels = useCallback(
+    async (options?: { silent?: boolean; connectionId?: string }) => {
+      const silent = options?.silent === true;
+      if (fetchingProviderModelsRef.current) return;
+      const activeConnection = options?.connectionId
+        ? connections.find((conn: any) => conn.id === options.connectionId)
+        : connections.find((conn: any) => conn.isActive !== false);
+      if (!activeConnection) {
+        if (!silent) {
+          notify.error("Please add an active connection first");
+        }
         return;
       }
 
-      let importedCount = 0;
-      for (const model of fetched) {
-        const modelId = model.id || model.name;
-        if (!modelId) continue;
-        // Qoder model ID format may be "qoder/auto" or "auto"
-        const cleanModelId = String(modelId).replace(/^qoder\//, "");
-        const alreadyExists =
-          customModels.some(
-            (entry: any) =>
-              entry.providerAlias === providerStorageAlias &&
-              entry.id === cleanModelId &&
-              (entry.kind || entry.type || "llm") === "llm",
-          ) ||
-          Object.values(modelAliases).includes(
-            `${providerStorageAlias}/${cleanModelId}`,
-          );
-        if (alreadyExists) continue;
-        // 9router parity: store under custom models, not aliases.
-        await handleAddCustomModel(cleanModelId, "llm", providerStorageAlias);
-        importedCount += 1;
-      }
+      fetchingProviderModelsRef.current = true;
+      setFetchingProviderModels(true);
+      try {
+        const res = await fetch(`/api/providers/${activeConnection.id}/import-models`, {
+          method: "POST",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.synced === false) {
+          if (!silent) {
+            notify.error(data.error || "Failed to fetch models");
+          }
+          return;
+        }
 
-      if (importedCount === 0) {
-        notify.success("All models already exist, no new models added");
-      } else {
-        notify.success(`Successfully added ${importedCount} models`);
+        const added = typeof data.added === "number" ? data.added : (data.imported ?? 0);
+        const total = typeof data.total === "number" ? data.total : 0;
+
         await fetchCustomModels();
+        am.refresh();
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("customModelChanged"));
         }
-      }
-    } catch (error: any) {
-      console.log("Error importing Qoder models:", error);
-      notify.error(`Error fetching models: ${error?.message || "unknown"}`);
-    } finally {
-      setImportingQoderModels(false);
-    }
-  };
 
-  // Fetch the live Cline /models catalog and add every model not yet present.
-  // Cline and ClinePass share the same catalog endpoint (api.cline.bot/api/v1/models).
-  const handleImportClineModels = async () => {
-    if (importingClineModels) return;
-    const activeConnection = connections.find((conn: any) => conn.isActive !== false);
-    if (!activeConnection) {
-      notify.error("Please add an active Cline connection first");
-      return;
-    }
-    setImportingClineModels(true);
-    try {
-      const res = await fetch(`/api/providers/${activeConnection.id}/models`);
-      const data = await res.json();
-      if (!res.ok) {
-        notify.error(data.error || "Failed to fetch models");
-        return;
-      }
-      const fetched = data.models || [];
-      if (fetched.length === 0) {
-        notify.error("No models returned");
-        return;
-      }
-      let importedCount = 0;
-      for (const model of fetched) {
-        const modelId = model.id || model.name;
-        if (!modelId) continue;
-        const alreadyExists =
-          customModels.some(
-            (entry: any) =>
-              entry.providerAlias === providerStorageAlias &&
-              entry.id === modelId &&
-              (entry.kind || entry.type || "llm") === "llm",
-          ) ||
-          Object.values(modelAliases).includes(
-            `${providerStorageAlias}/${modelId}`,
-          );
-        if (alreadyExists) continue;
-        await handleAddCustomModel(modelId, "llm", providerStorageAlias);
-        importedCount += 1;
-      }
-      if (importedCount === 0) {
-        notify.success("All models already exist, no new models added");
-      } else {
-        notify.success(`Successfully added ${importedCount} models`);
-        await fetchCustomModels();
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("customModelChanged"));
+        if (!silent) {
+          if (added > 0) {
+            notify.success(`Fetched ${total} models (${added} new)`);
+          } else if (data.warning) {
+            notify.warning(data.warning);
+          } else {
+            notify.success(`Models up to date (${total} available)`);
+          }
+        } else if (added > 0) {
+          notify.success(`Auto-fetched ${added} new model${added === 1 ? "" : "s"}`);
         }
+      } catch (error: any) {
+        console.log("Error fetching provider models:", error);
+        if (!silent) {
+          notify.error(`Error fetching models: ${error?.message || "unknown"}`);
+        }
+      } finally {
+        fetchingProviderModelsRef.current = false;
+        setFetchingProviderModels(false);
       }
-    } catch (error: any) {
-      console.log("Error importing Cline models:", error);
-      notify.error(`Error fetching models: ${error?.message || "unknown"}`);
-    } finally {
-      setImportingClineModels(false);
-    }
-  };
+    },
+    [connections, fetchCustomModels, am.refresh, notify]
+  );
 
   const handleRunOneByOneTest = async () => {
     if (oneByOneRunning || connections.length === 0) return;
@@ -735,6 +679,17 @@ export default function ProviderDetailPageClient() {
     if (!fetcher) return;
     fetchSuggestedModels(fetcher).then(setSuggestedModels);
   }, [providerId]);
+
+  // Auto-fetch available models when an active connection is present or newly added
+  useEffect(() => {
+    if (!providerId || isCompatible || loading) return;
+    const activeConnection = connections.find((conn: any) => conn.isActive !== false);
+    if (!activeConnection?.id) return;
+    const key = `${providerId}:${activeConnection.id}`;
+    if (autoFetchedConnRef.current.has(key)) return;
+    autoFetchedConnRef.current.add(key);
+    void handleFetchProviderModels({ silent: true, connectionId: activeConnection.id });
+  }, [providerId, connections, isCompatible, loading, handleFetchProviderModels]);
 
   const handleSetAlias = async (modelId, alias, providerAliasOverride = providerAlias) => {
     const fullModel = `${providerAliasOverride}/${modelId}`;
@@ -1360,31 +1315,20 @@ export default function ProviderDetailPageClient() {
         </button>
 
 
-        {/* Import Qoder models button — only show for qoder provider */}
-        {providerId === "qoder" && connections.some((conn: any) => conn.isActive !== false) && (
+        {/* Fetch models button — available whenever an active connection exists */}
+        {connections.some((conn: any) => conn.isActive !== false) && (
           <button
-            onClick={handleImportQoderModels}
-            disabled={importingQoderModels}
+            onClick={() => handleFetchProviderModels()}
+            disabled={fetchingProviderModels}
             className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-blue-500/40 px-3 py-2 text-xs text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-500 hover:bg-blue-500/5 sm:w-auto disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <span className="material-symbols-outlined text-sm" style={importingQoderModels ? { animation: "spin 1s linear infinite" } : undefined}>
-              {importingQoderModels ? "progress_activity" : "download"}
+            <span
+              className="material-symbols-outlined text-sm"
+              style={fetchingProviderModels ? { animation: "spin 1s linear infinite" } : undefined}
+            >
+              {fetchingProviderModels ? "progress_activity" : "download"}
             </span>
-            {importingQoderModels ? "Fetching..." : "Fetch Qoder Models"}
-          </button>
-        )}
-
-        {/* Import Cline /models catalog button — only show for cline and clinepass providers */}
-        {(providerId === "cline" || providerId === "clinepass") && connections.some((conn: any) => conn.isActive !== false) && (
-          <button
-            onClick={handleImportClineModels}
-            disabled={importingClineModels}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-blue-500/40 px-3 py-2 text-xs text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-500 hover:bg-blue-500/5 sm:w-auto disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <span className="material-symbols-outlined text-sm" style={importingClineModels ? { animation: "spin 1s linear infinite" } : undefined}>
-              {importingClineModels ? "progress_activity" : "download"}
-            </span>
-            {importingClineModels ? "Fetching..." : "Import from /models"}
+            {fetchingProviderModels ? "Fetching..." : "Fetch Models"}
           </button>
         )}
 
@@ -1943,6 +1887,18 @@ export default function ProviderDetailPageClient() {
             const activeIds = am.enabledRows.map((r) => r.id);
             return (
               <div className="flex flex-wrap items-center gap-2">
+                {connections.some((conn: any) => conn.isActive !== false) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="sync"
+                    onClick={() => handleFetchProviderModels()}
+                    loading={fetchingProviderModels}
+                    disabled={fetchingProviderModels}
+                  >
+                    {fetchingProviderModels ? "Fetching..." : "Fetch Models"}
+                  </Button>
+                )}
                 {hasFreeModels && (
                   <button
                     type="button"
